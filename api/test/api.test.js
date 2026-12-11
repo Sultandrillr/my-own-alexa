@@ -58,3 +58,18 @@ test('post and list events', async () => {
   const list = await json('/v1/events');
   assert.strictEqual(list.body.length, 1);
 });
+
+test('voice stream counts received audio', async () => {
+  const { WebSocket } = require('ws');
+  const ws = new WebSocket(base.replace('http', 'ws') + '/v1/voice/stream');
+  await new Promise((resolve) => ws.on('open', resolve));
+  const reply = new Promise((resolve) => ws.on('message', (d) => resolve(JSON.parse(d.toString()))));
+  ws.send(JSON.stringify({ device: 'test-mic', sampleRate: 16000, bits: 16, channels: 1 }));
+  ws.send(Buffer.alloc(3200)); // 0.1 s of 16 kHz 16-bit mono
+  ws.send(JSON.stringify({ event: 'end' }));
+  const summary = await reply;
+  ws.close();
+  assert.strictEqual(summary.bytes, 3200);
+  assert.strictEqual(summary.frames, 1);
+  assert.strictEqual(summary.seconds, 0.1);
+});

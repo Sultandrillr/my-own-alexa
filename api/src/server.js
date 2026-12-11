@@ -1,5 +1,8 @@
 // Dummy in-memory API for testing. No database, no Zigbee, no real classifier.
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { WebSocketServer } = require('ws');
 
 const lights = {
   living_room: { id: 'living_room', name: 'Living room', on: false, brightness: 100 },
@@ -91,6 +94,90 @@ async function handle(req, res) {
 }
 
 const server = http.createServer(handle);
+
+// --- Voice stream: ESP32 sends a JSON header, then binary PCM frames, then {"event":"end"} ---
+const wss = new WebSocketServer({ noServer: true });
+const RECORD_DIR = process.env.RECORD_DIR; // optional: save each stream as a .wav
+
+function wavHeader(dataLength, sampleRate, channels, bits) {
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0);
+  h.writeUInt32LE(36 + dataLength, 4);
+  h.write('WAVEfmt ', 8);
+  h.writeUInt32LE(16, 16);
+  h.writeUInt16LE(1, 20);
+  h.writeUInt16LE(channels, 22);
+  h.writeUInt32LE(sampleRate, 24);
+  h.writeUInt32LE((sampleRate * channels * bits) / 8, 28);
+  h.writeUInt16LE((channels * bits) / 8, 32);
+  h.writeUInt16LE(bits, 34);
+  h.write('data', 36);
+  h.writeUInt32LE(dataLength, 40);
+  return h;
+}
+
+wss.on('connection', (ws) => {
+  let meta = null;
+  let chunks = [];
+  let bytes = 0;
+  let frames = 0;
+  console.log('voice: client connected');
+
+  const finish = () => {
+    if (!meta) return;
+    const { sampleRate, bits, channels, device } = meta;
+    const seconds = bytes / ((sampleRate * bits * channels) / 8);
+    const summary = { event: 'received', device, frames, bytes, seconds: Number(seconds.toFixed(2)) };
+    console.log('voice: stream ended', summary);
+    if (RECORD_DIR && bytes > 0) {
+      fs.mkdirSync(RECORD_DIR, { recursive: true });
+      const file = path.join(RECORD_DIR, `${device}-${Date.now()}.wav`);
+      fs.writeFileSync(file, Buffer.concat([wavHeader(bytes, sampleRate, channels, bits), ...chunks]));
+      summary.file = file;
+    }
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(summary));
+    meta = null;
+    chunks = [];
+    bytes = 0;
+    frames = 0;
+  };
+
+  ws.on('message', (data, isBinary) => {
+    if (isBinary) {
+      if (!meta) return;
+      bytes += data.length;
+      frames += 1;
+      if (RECORD_DIR) chunks.push(Buffer.from(data));
+      if (frames % 31 === 0) console.log(`voice: ${meta.device} ${frames} frames, ${bytes} bytes`);
+      return;
+    }
+    let msg;
+    try {
+      msg = JSON.parse(data.toString());
+    } catch {
+      return ws.send(JSON.stringify({ error: 'invalid json' }));
+    }
+    if (msg.event === 'end') return finish();
+    meta = {
+      device: msg.device || 'unknown',
+      sampleRate: msg.sampleRate || 16000,
+      bits: msg.bits || 16,
+      channels: msg.channels || 1,
+    };
+    console.log('voice: stream started', meta);
+  });
+
+  ws.on('close', () => {
+    finish();
+    console.log('voice: client disconnected');
+  });
+});
+
+server.on('upgrade', (req, socket, head) => {
+  const { pathname } = new URL(req.url, 'http://localhost');
+  if (pathname !== '/v1/voice/stream') return socket.destroy();
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+});
 
 if (require.main === module) {
   const port = process.env.PORT || 3000;
