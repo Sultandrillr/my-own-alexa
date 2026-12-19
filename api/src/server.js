@@ -41,6 +41,30 @@ function classify(text) {
   return { intent, target: light ? light.id : null, confidence: intent === 'unknown' ? 0 : 0.9 };
 }
 
+// Run a transcript through the classifier and apply it to the lights.
+function runCommand(text) {
+  const result = classify(text);
+  let executed = false;
+  if (result.target && result.intent !== 'unknown') {
+    lights[result.target].on = result.intent === 'turn_on';
+    executed = true;
+  }
+  return { transcript: text, ...result, executed };
+}
+
+// Speech-to-text via any OpenAI-compatible server (whisper.cpp server, faster-whisper-server, ...).
+const STT_URL = process.env.STT_URL; // e.g. http://stt:8080/v1/audio/transcriptions
+async function transcribe(wav) {
+  const form = new FormData();
+  form.append('file', new Blob([wav], { type: 'audio/wav' }), 'audio.wav');
+  form.append('model', process.env.STT_MODEL || 'whisper-1');
+  form.append('response_format', 'json');
+  const res = await fetch(STT_URL, { method: 'POST', body: form });
+  if (!res.ok) throw new Error(`stt failed: ${res.status}`);
+  const { text } = await res.json();
+  return (text || '').trim();
+}
+
 async function handle(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const parts = url.pathname.split('/').filter(Boolean);
@@ -68,13 +92,7 @@ async function handle(req, res) {
     if (key === 'POST /v1/voice/command') {
       const { text } = await readJson(req);
       if (typeof text !== 'string') return send(res, 400, { error: 'text is required' });
-      const result = classify(text);
-      let executed = false;
-      if (result.target && result.intent !== 'unknown') {
-        lights[result.target].on = result.intent === 'turn_on';
-        executed = true;
-      }
-      return send(res, 200, { transcript: text, ...result, executed });
+      return send(res, 200, runCommand(text));
     }
 
     if (key === 'GET /v1/events') return send(res, 200, events);
@@ -123,23 +141,39 @@ wss.on('connection', (ws) => {
   let frames = 0;
   console.log('voice: client connected');
 
-  const finish = () => {
+  const finish = async () => {
     if (!meta) return;
     const { sampleRate, bits, channels, device } = meta;
+    const pcm = chunks;
+    const wanted = RECORD_DIR || STT_URL;
     const seconds = bytes / ((sampleRate * bits * channels) / 8);
     const summary = { event: 'received', device, frames, bytes, seconds: Number(seconds.toFixed(2)) };
     console.log('voice: stream ended', summary);
-    if (RECORD_DIR && bytes > 0) {
-      fs.mkdirSync(RECORD_DIR, { recursive: true });
-      const file = path.join(RECORD_DIR, `${device}-${Date.now()}.wav`);
-      fs.writeFileSync(file, Buffer.concat([wavHeader(bytes, sampleRate, channels, bits), ...chunks]));
-      summary.file = file;
-    }
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(summary));
+    const wav = wanted && bytes > 0
+      ? Buffer.concat([wavHeader(bytes, sampleRate, channels, bits), ...pcm])
+      : null;
     meta = null;
     chunks = [];
     bytes = 0;
     frames = 0;
+    if (RECORD_DIR && wav) {
+      fs.mkdirSync(RECORD_DIR, { recursive: true });
+      const file = path.join(RECORD_DIR, `${device}-${Date.now()}.wav`);
+      fs.writeFileSync(file, wav);
+      summary.file = file;
+    }
+    const reply = (msg) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(msg));
+    reply(summary);
+    if (STT_URL && wav) {
+      try {
+        const text = await transcribe(wav);
+        console.log('voice: transcript', JSON.stringify(text));
+        reply({ event: 'command', ...runCommand(text) });
+      } catch (err) {
+        console.error('voice:', err.message);
+        reply({ event: 'error', error: err.message });
+      }
+    }
   };
 
   ws.on('message', (data, isBinary) => {
@@ -147,7 +181,7 @@ wss.on('connection', (ws) => {
       if (!meta) return;
       bytes += data.length;
       frames += 1;
-      if (RECORD_DIR) chunks.push(Buffer.from(data));
+      if (RECORD_DIR || STT_URL) chunks.push(Buffer.from(data));
       if (frames % 31 === 0) console.log(`voice: ${meta.device} ${frames} frames, ${bytes} bytes`);
       return;
     }
