@@ -73,3 +73,37 @@ test('voice stream counts received audio', async () => {
   assert.strictEqual(summary.frames, 1);
   assert.strictEqual(summary.seconds, 0.1);
 });
+
+test('voice stream reports audio levels', async () => {
+  const { WebSocket } = require('ws');
+  const ws = new WebSocket(base.replace('http', 'ws') + '/v1/voice/stream');
+  await new Promise((resolve) => ws.on('open', resolve));
+  const reply = new Promise((resolve) => ws.on('message', (d) => resolve(JSON.parse(d.toString()))));
+  // 1 s of a 440 Hz sine at amplitude 10000
+  const pcm = Buffer.alloc(32000);
+  for (let i = 0; i < 16000; i++) {
+    pcm.writeInt16LE(Math.round(10000 * Math.sin((2 * Math.PI * 440 * i) / 16000)), i * 2);
+  }
+  ws.send(JSON.stringify({ device: 'sine', sampleRate: 16000, bits: 16, channels: 1 }));
+  ws.send(pcm);
+  ws.send(JSON.stringify({ event: 'end' }));
+  const summary = await reply;
+  ws.close();
+  assert.ok(summary.peak >= 9990 && summary.peak <= 10000, `peak ${summary.peak}`);
+  assert.ok(Math.abs(summary.rms - 7071) < 20, `rms ${summary.rms}`);
+  assert.strictEqual(summary.note, undefined);
+});
+
+test('silent audio is flagged', async () => {
+  const { WebSocket } = require('ws');
+  const ws = new WebSocket(base.replace('http', 'ws') + '/v1/voice/stream');
+  await new Promise((resolve) => ws.on('open', resolve));
+  const reply = new Promise((resolve) => ws.on('message', (d) => resolve(JSON.parse(d.toString()))));
+  ws.send(JSON.stringify({ device: 'silent', sampleRate: 16000, bits: 16, channels: 1 }));
+  ws.send(Buffer.alloc(3200));
+  ws.send(JSON.stringify({ event: 'end' }));
+  const summary = await reply;
+  ws.close();
+  assert.strictEqual(summary.peak, 0);
+  assert.match(summary.note, /all zeros/);
+});

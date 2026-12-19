@@ -134,11 +134,32 @@ function wavHeader(dataLength, sampleRate, channels, bits) {
   return h;
 }
 
+// Level meter over 16-bit little-endian PCM, so we can tell real audio from silence/noise.
+function newLevel() {
+  return { peak: 0, sumSq: 0, n: 0 };
+}
+function addLevel(level, buf) {
+  for (let i = 0; i + 1 < buf.length; i += 2) {
+    const s = buf.readInt16LE(i);
+    const a = Math.abs(s);
+    if (a > level.peak) level.peak = a;
+    level.sumSq += s * s;
+    level.n += 1;
+  }
+}
+const dbfs = (v) => (v > 0 ? Number((20 * Math.log10(v / 32768)).toFixed(1)) : -Infinity);
+function describeLevel(level) {
+  const rms = level.n ? Math.sqrt(level.sumSq / level.n) : 0;
+  return { peak: level.peak, rms: Math.round(rms), peak_db: dbfs(level.peak), rms_db: dbfs(rms) };
+}
+
 wss.on('connection', (ws) => {
   let meta = null;
   let chunks = [];
   let bytes = 0;
   let frames = 0;
+  let level = newLevel();
+  let tick = newLevel(); // level since the last progress log line
   console.log('voice: client connected');
 
   const finish = async () => {
@@ -147,7 +168,12 @@ wss.on('connection', (ws) => {
     const pcm = chunks;
     const wanted = RECORD_DIR || STT_URL;
     const seconds = bytes / ((sampleRate * bits * channels) / 8);
-    const summary = { event: 'received', device, frames, bytes, seconds: Number(seconds.toFixed(2)) };
+    const stats = describeLevel(level);
+    const summary = { event: 'received', device, frames, bytes, seconds: Number(seconds.toFixed(2)), ...stats };
+    if (bits !== 16) summary.note = `levels assume 16-bit audio, got ${bits}-bit`;
+    else if (stats.peak === 0) summary.note = 'all zeros: mic not producing data (check SD wiring / L/R pin)';
+    else if (stats.peak >= 32767) summary.note = 'clipping: lower the shift in the firmware';
+    else if (stats.peak < 300) summary.note = 'very quiet: raise gain (smaller shift in the firmware)';
     console.log('voice: stream ended', summary);
     const wav = wanted && bytes > 0
       ? Buffer.concat([wavHeader(bytes, sampleRate, channels, bits), ...pcm])
@@ -156,6 +182,8 @@ wss.on('connection', (ws) => {
     chunks = [];
     bytes = 0;
     frames = 0;
+    level = newLevel();
+    tick = newLevel();
     if (RECORD_DIR && wav) {
       fs.mkdirSync(RECORD_DIR, { recursive: true });
       const file = path.join(RECORD_DIR, `${device}-${Date.now()}.wav`);
@@ -182,7 +210,13 @@ wss.on('connection', (ws) => {
       bytes += data.length;
       frames += 1;
       if (RECORD_DIR || STT_URL) chunks.push(Buffer.from(data));
-      if (frames % 31 === 0) console.log(`voice: ${meta.device} ${frames} frames, ${bytes} bytes`);
+      addLevel(level, data);
+      addLevel(tick, data);
+      if (frames % 31 === 0) {
+        const t = describeLevel(tick);
+        console.log(`voice: ${meta.device} ${frames} frames, ${bytes} bytes, peak ${t.peak_db} dBFS, rms ${t.rms_db} dBFS`);
+        tick = newLevel();
+      }
       return;
     }
     let msg;
